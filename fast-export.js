@@ -21,11 +21,24 @@ window.soundLayerFastExport = async ({video,tracks,sources,keepOriginal,original
   if(!await m.canEncodeAudio(audioCodec,{sampleRate:48000,numberOfChannels:2}))throw new Error('Браузер не має потрібного швидкого аудіокодека');
   const ac=new (window.AudioContext||window.webkitAudioContext)();
   const srcBuffers=new Map();
+  const streamedInputs=[];
   try{
     onProgress('Підготовка аудіо','Декодування звуків у браузері…',12);
     for(const t of tracks){
       if(srcBuffers.has(t.sourceId))continue;
       const src=sources.get(t.sourceId);if(!src)throw new Error('Немає звукового файлу');
+      // Decode large local recordings in blocks instead of allocating hours of PCM.
+      if(src.file&&src.file.size>30*1024*1024){
+        const audioInput=new m.Input({formats:m.ALL_FORMATS,source:new m.BlobSource(src.file)});
+        streamedInputs.push(audioInput);
+        const audioTrack=await audioInput.getPrimaryAudioTrack();
+        if(!audioTrack)throw new Error(`Не знайдено аудіодоріжку у «${src.name||src.file.name}»`);
+        const natural=await audioInput.computeDuration();
+        if(!Number.isFinite(natural)||natural<=0)throw new Error(`Не вдалося визначити тривалість «${src.name||src.file.name}»`);
+        srcBuffers.set(t.sourceId,{sink:new m.AudioBufferSink(audioTrack),duration:natural});
+        if(cancelled())throw new Error('Скасовано');
+        continue;
+      }
       const decodeUrl=async url=>{
         const response=await fetch(url,{mode:'cors'});
         if(!response.ok)throw new Error('HTTP '+response.status);
@@ -97,6 +110,40 @@ window.soundLayerFastExport = async ({video,tracks,sources,keepOriginal,original
           const natural=audio.duration;
           const first=start-track.start,last=start+seconds-track.start;
           if(last<=0||first>=track.duration)continue;
+          if(audio.sink){
+            const overlap=track.loop?Math.min(.12,natural*.06):0;
+            const period=track.loop?Math.max(.01,natural-overlap):natural;
+            const kMin=track.loop?Math.max(0,Math.floor((first-natural)/period)):0;
+            const kMax=track.loop?Math.ceil(last/period):0;
+            for(let k=kMin;k<=kMax;k++){
+              const pos=k*period;
+              if(pos>=track.duration)break;
+              const from=Math.max(0,first-pos),to=Math.min(natural,last-pos,track.duration-pos);
+              if(to<=from)continue;
+              for await(const {buffer,timestamp} of audio.sink.buffers(from,to)){
+                if(cancelled())throw new Error('Скасовано');
+                const begin=Math.max(from,timestamp),end=Math.min(to,timestamp+buffer.duration);
+                if(end<=begin)continue;
+                const playAt=track.start+pos+begin-start;
+                const node=ctx.createBufferSource();node.buffer=buffer;
+                const gain=ctx.createGain();node.connect(gain);gain.connect(ctx.destination);
+                const envelope=x=>{
+                  const t=pos+x;let vol=track.volume/100;
+                  if(track.fadeIn)vol*=Math.min(1,Math.max(0,t/track.fadeIn));
+                  if(track.fadeOut)vol*=Math.min(1,Math.max(0,(track.duration-t)/track.fadeOut));
+                  if(k>0&&overlap)vol*=Math.min(1,x/overlap);
+                  if(track.loop&&pos+natural<track.duration&&overlap)vol*=Math.min(1,(natural-x)/overlap);
+                  return Math.max(0,vol);
+                };
+                gain.gain.setValueAtTime(envelope(begin),playAt);
+                const points=[end];
+                for(const x of [overlap,natural-overlap,track.fadeIn-pos,track.duration-track.fadeOut-pos])if(x>begin&&x<end)points.push(x);
+                for(const x of points.sort((a,b)=>a-b))gain.gain.linearRampToValueAtTime(envelope(x),playAt+x-begin);
+                node.start(playAt,begin-timestamp,end-begin);
+              }
+            }
+            continue;
+          }
           if(track.loop){
             // Smooth each loop seam. Slight overlap to avoid abrupt repeated-sample clicks.
             const overlap=Math.min(.12,natural*.06);
@@ -157,6 +204,6 @@ window.soundLayerFastExport = async ({video,tracks,sources,keepOriginal,original
     if(cancelled())throw new Error('Скасовано');
     if(!target.buffer)throw new Error('Порожній вихідний файл');
     return {blob:new Blob([target.buffer],{type:format==='mp4'?'video/mp4':format==='webm'?'video/webm':'video/x-matroska'}),format};
-  }finally{await ac.close().catch(()=>{}); input.dispose?.();}
+  }finally{for(const audioInput of streamedInputs)audioInput.dispose(); await ac.close().catch(()=>{}); input.dispose?.();}
 };
 
