@@ -26,11 +26,25 @@ window.soundLayerFastExport = async ({video,tracks,sources,keepOriginal,original
     for(const t of tracks){
       if(srcBuffers.has(t.sourceId))continue;
       const src=sources.get(t.sourceId);if(!src)throw new Error('Немає звукового файлу');
-      const bytes=src.file?await src.file.arrayBuffer():await (async()=>{
-        try{const response=await fetch(src.url,{mode:'cors'});if(!response.ok)throw new Error('Звук недоступний');return response.arrayBuffer();}
-        catch(err){if(!src.fallbackUrl)throw err;return (await fetch(src.fallbackUrl)).arrayBuffer();}
-      })();
-      srcBuffers.set(t.sourceId,await ac.decodeAudioData(bytes));
+      const decodeUrl=async url=>{
+        const response=await fetch(url,{mode:'cors'});
+        if(!response.ok)throw new Error('HTTP '+response.status);
+        return ac.decodeAudioData(await response.arrayBuffer());
+      };
+      let buffer;
+      try{
+        buffer=src.file?await ac.decodeAudioData(await src.file.arrayBuffer()):await decodeUrl(src.url);
+      }catch(err){
+        if(cancelled())throw new Error('Скасовано');
+        if(!src.file&&src.fallbackUrl){
+          onProgress('Підготовка аудіо',`Основний запис «${src.name}» недоступний; використовуємо резервний звук…`,12);
+          try{buffer=await decodeUrl(src.fallbackUrl);}
+          catch(fallbackError){throw new Error(`Не вдалося декодувати звук «${src.name}» або його резервну копію: ${fallbackError.message}`);}
+        }else{
+          throw new Error(`Не вдалося декодувати звук «${src.name||src.file?.name||t.sourceId}»: ${err.message}`);
+        }
+      }
+      srcBuffers.set(t.sourceId,buffer);
       if(cancelled())throw new Error('Скасовано');
     }
     const orig=keepOriginal?await input.getPrimaryAudioTrack():null;
@@ -145,3 +159,4 @@ window.soundLayerFastExport = async ({video,tracks,sources,keepOriginal,original
     return {blob:new Blob([target.buffer],{type:format==='mp4'?'video/mp4':format==='webm'?'video/webm':'video/x-matroska'}),format};
   }finally{await ac.close().catch(()=>{}); input.dispose?.();}
 };
+
